@@ -22,5 +22,11 @@
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Flix uses your local network to pair with nearby devices and receive screenshots.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_flix._tcp</string>
+    </array>
 </dict>
 </plist>

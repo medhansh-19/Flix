@@ -6,6 +6,8 @@ Flix is a native Mac utility with an Android sender. Open a screenshot on Androi
 
 The plan has four Mac phases and two Android phases. A local test sender lets us build and verify the first two Mac phases. The first real phone transfer happens in phase 3, so the desktop and phone can be tuned together.
 
+The [receiver protocol](receiver-protocol.md) specifies the pairing and screenshot exchange for phases 2 and 3. The [test sender instructions](../README.md#try-local-pairing-and-transfer) describe how to exercise it without an Android build.
+
 | Phase | Build | Verify before moving on |
 | --- | --- | --- |
 | **1. Mac · Paper preview** | Build a Swift/AppKit menu bar app for the M4 Air. Use a local screenshot fixture to open a floating paper card with a short landing animation. Add Save As, Copy Image and Dismiss. Store the received image in an app-managed temporary inbox. | Trigger a preview while typing in another app. It lands without taking keyboard focus. Dismiss it and confirm the temporary copy is cleaned up. Save another copy to a folder you choose. Check that nothing was written to Downloads automatically. |

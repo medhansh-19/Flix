@@ -28,7 +28,7 @@ final class PaperPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     }
 
-    func land() {
+    func land(slot: Int = 0) {
         let pointer = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main
         else { return }
@@ -36,8 +36,10 @@ final class PaperPanel: NSPanel {
         let safeArea = screen.visibleFrame.insetBy(dx: 24, dy: 24)
         let width = min(frame.width, safeArea.width)
         let height = min(frame.height, safeArea.height)
+        let offset = CGFloat(slot % 6) * 24
         let destination = NSRect(
-            x: safeArea.maxX - width, y: safeArea.maxY - height, width: width, height: height
+            x: max(safeArea.minX, safeArea.maxX - width - offset),
+            y: max(safeArea.minY, safeArea.maxY - height - offset), width: width, height: height
         )
 
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -63,8 +65,12 @@ final class PaperPanel: NSPanel {
         paperView.setFeedback(message, isError: isError)
     }
 
-    func setExportInProgress(_ isExporting: Bool) {
-        paperView.setExportInProgress(isExporting)
+    func setActions(ready: Bool, receiving: Bool, exporting: Bool) {
+        paperView.setActions(ready: ready, receiving: receiving, exporting: exporting)
+    }
+
+    func setProgress(receivedBytes: Int, byteCount: Int) {
+        paperView.setProgress(receivedBytes: receivedBytes, byteCount: byteCount)
     }
 }
 
@@ -84,15 +90,19 @@ private final class PaperView: NSView {
     private let save: NSButton
     private let copy: NSButton
     private let dismiss: NSButton
+    private let cancel: NSButton
+    private let progress: NSProgressIndicator
 
     init(image: NSImage, name: String, details: String, target: AnyObject) {
         feedback = NSTextField(labelWithString: details)
-        save = NSButton(title: "Save As…", target: target, action: #selector(AppDelegate.saveAs))
-        copy = NSButton(title: "Copy Image", target: target, action: #selector(AppDelegate.copyImage))
+        save = NSButton(title: "Save As…", target: target, action: #selector(PaperCard.saveAs))
+        copy = NSButton(title: "Copy Image", target: target, action: #selector(PaperCard.copyImage))
+        cancel = NSButton(title: "Cancel Transfer", target: target, action: #selector(PaperCard.cancel))
+        progress = NSProgressIndicator()
         if let icon = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Dismiss") {
-            dismiss = NSButton(image: icon, target: target, action: #selector(AppDelegate.dismiss))
+            dismiss = NSButton(image: icon, target: target, action: #selector(PaperCard.dismiss))
         } else {
-            dismiss = NSButton(title: "Dismiss", target: target, action: #selector(AppDelegate.dismiss))
+            dismiss = NSButton(title: "Dismiss", target: target, action: #selector(PaperCard.dismiss))
         }
         super.init(frame: .zero)
         wantsLayer = true
@@ -120,16 +130,21 @@ private final class PaperView: NSView {
         feedback.textColor = .secondaryLabelColor
         feedback.lineBreakMode = .byTruncatingTail
 
-        for button in [copy, save] {
+        for button in [copy, save, cancel] {
             button.bezelStyle = .rounded
         }
+        progress.controlSize = .small
+        progress.style = .bar
+        progress.isIndeterminate = false
+        progress.setAccessibilityLabel("Receiving screenshot")
 
         let actions = NSStackView(views: [copy, save])
         actions.orientation = .horizontal
         actions.distribution = .fillEqually
+        actions.detachesHiddenViews = false
         actions.spacing = 8
 
-        for view in [heading, dismiss, preview, feedback, actions] {
+        for view in [heading, dismiss, preview, feedback, actions, cancel, progress] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -155,6 +170,12 @@ private final class PaperView: NSView {
             actions.leadingAnchor.constraint(equalTo: preview.leadingAnchor),
             actions.trailingAnchor.constraint(equalTo: preview.trailingAnchor),
             actions.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
+
+            cancel.trailingAnchor.constraint(equalTo: actions.trailingAnchor),
+            cancel.centerYAnchor.constraint(equalTo: actions.centerYAnchor),
+            progress.leadingAnchor.constraint(equalTo: actions.leadingAnchor),
+            progress.trailingAnchor.constraint(equalTo: cancel.leadingAnchor, constant: -8),
+            progress.centerYAnchor.constraint(equalTo: actions.centerYAnchor),
         ])
     }
 
@@ -180,10 +201,24 @@ private final class PaperView: NSView {
         feedback.textColor = isError ? .systemRed : .secondaryLabelColor
     }
 
-    func setExportInProgress(_ isExporting: Bool) {
-        save.isEnabled = !isExporting
-        copy.isEnabled = !isExporting
-        dismiss.isEnabled = !isExporting
+    func setActions(ready: Bool, receiving: Bool, exporting: Bool) {
+        save.isHidden = !ready
+        copy.isHidden = !ready
+        save.isEnabled = ready && !exporting
+        copy.isEnabled = ready && !exporting
+        dismiss.isEnabled = !exporting
+        cancel.isHidden = !receiving
+        progress.isHidden = !receiving
+    }
+
+    func setProgress(receivedBytes: Int, byteCount: Int) {
+        progress.maxValue = Double(byteCount)
+        progress.doubleValue = Double(receivedBytes)
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        let received = formatter.string(fromByteCount: Int64(receivedBytes))
+        let total = formatter.string(fromByteCount: Int64(byteCount))
+        setFeedback("Receiving · \(received) of \(total)", isError: false)
     }
 }
 

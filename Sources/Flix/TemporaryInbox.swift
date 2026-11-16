@@ -1,15 +1,15 @@
 import Foundation
 
-struct IncomingScreenshot {
+struct IncomingScreenshot: Sendable {
     let url: URL
     let name: String
     let receivedAt: Date
 }
 
-struct TemporaryInbox {
+struct TemporaryInbox: Sendable {
     static let lifetime: TimeInterval = 24 * 60 * 60
 
-    private let files = FileManager.default
+    private var files: FileManager { .default }
     private let directory: URL
 
     init(directory: URL = FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -29,7 +29,36 @@ struct TemporaryInbox {
         try remove(item.url)
     }
 
-    func removeExpired(at date: Date = .now, preserving current: URL? = nil) throws {
+    func beginUpload() throws -> (URL, FileHandle) {
+        try prepare()
+        let url = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension("partial")
+        let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        return (url, FileHandle(fileDescriptor: descriptor, closeOnDealloc: true))
+    }
+
+    func finishUpload(at partial: URL, named name: String, extension fileExtension: String) throws
+        -> IncomingScreenshot {
+        let destination = partial.deletingPathExtension().appendingPathExtension(fileExtension)
+        try files.moveItem(at: partial, to: destination)
+        return IncomingScreenshot(url: destination, name: name, receivedAt: .now)
+    }
+
+    func discardUpload(at url: URL) throws {
+        try remove(url)
+    }
+
+    func removeAbandonedUploads() throws {
+        try prepare()
+        for url in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey])
+        where url.pathExtension == "partial" && UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil {
+            if try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true {
+                try remove(url)
+            }
+        }
+    }
+
+    func removeExpired(at date: Date = .now, preserving current: [URL] = []) throws {
         try prepare()
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
         let candidates = try files.contentsOfDirectory(
@@ -38,9 +67,9 @@ struct TemporaryInbox {
         )
         let cutoff = date.addingTimeInterval(-Self.lifetime)
         var firstError: (any Error)?
-        let preservedPath = current?.standardizedFileURL.path
-        for file in candidates where file.standardizedFileURL.path != preservedPath {
-            guard file.pathExtension == "png",
+        let preservedPaths = Set(current.map { $0.standardizedFileURL.path })
+        for file in candidates where !preservedPaths.contains(file.standardizedFileURL.path) {
+            guard ["png", "jpg", "jpeg", "heic", "heif", "webp"].contains(file.pathExtension),
                   UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil
             else { continue }
 
