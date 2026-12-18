@@ -6,29 +6,53 @@ import UniformTypeIdentifiers
 final class PaperCard: NSObject {
     let id: UUID
     let name: String
+    let kind: ArrivalKind
+    let landingX: Double
     let isDemo: Bool
+    var displayID: NSNumber?
     weak var controller: AppDelegate?
     var panel: PaperPanel?
-    var screenshot: IncomingScreenshot?
-    var receiving: Bool
+    var state: PaperState = .receiving(receivedBytes: 0, byteCount: 0)
+    var readyAt: Date?
+    var isDragging = false
 
-    init(id: UUID, name: String, isDemo: Bool, controller: AppDelegate) {
+    var content: ArrivalContent? {
+        if case .ready(let content) = state { content } else { nil }
+    }
+
+    var receiving: Bool {
+        if case .receiving = state { true } else { false }
+    }
+
+    var displayName: String { content?.file?.name ?? name }
+
+    init(id: UUID, name: String, kind: ArrivalKind, landingX: Double, isDemo: Bool, controller: AppDelegate) {
         self.id = id
         self.name = name
+        self.kind = kind
+        self.landingX = landingX
         self.isDemo = isDemo
         self.controller = controller
-        receiving = !isDemo
     }
 
     @objc func saveAs() { controller?.saveAs(self) }
-    @objc func copyImage() { controller?.copyImage(self) }
+    @objc func copyItem() { controller?.copyItem(self) }
+    @objc func openLink() { controller?.openLink(self) }
+    @objc func toggleVideo() { panel?.toggleVideo() }
     @objc func cancel() { controller?.cancel(self) }
     @objc func dismiss() { controller?.dismiss(self) }
+
+    func dragChanged(_ active: Bool) {
+        isDragging = active
+        controller?.dragChanged()
+    }
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let inbox = TemporaryInbox()
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let demoOnly = CommandLine.arguments.contains("--demo-only")
+    private lazy var inbox = demoOnly ? TemporaryInbox(directory: FileManager.default.temporaryDirectory
+        .appendingPathComponent("Flix-Demo-Inbox", isDirectory: true)) : TemporaryInbox()
     private let logger = Logger(subsystem: "dev.flix.mac", category: "preview")
     private var statusItem: NSStatusItem?
     private var cards: [PaperCard] = []
@@ -39,6 +63,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var showAction: NSMenuItem?
     private var saveAction: NSMenuItem?
     private var copyAction: NSMenuItem?
+    private var loginAction: NSMenuItem?
+    private let internetPreference = "internetReceiverEnabled"
+    private var internetAction: NSMenuItem?
+    private var internetReady = false
+    private var networkItem: NSMenuItem?
+    private var openAction: NSMenuItem?
     private var cancelAction: NSMenuItem?
     private var dismissAction: NSMenuItem?
     private var arrivalsItem: NSMenuItem?
@@ -49,6 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var receiver: FlixReceiver?
     private var receiverReady = false
     private var pairingWindow: PairingWindow?
+    private let positionMarker = PositionMarker()
     private var pairingRequests: [String: String] = [:]
     private var pairedDevices: [PairedDevice] = []
     private var pairOnLaunch = CommandLine.arguments.contains("--pair")
@@ -57,6 +88,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         installMenu()
         cleanInbox()
+        if !demoOnly {
+            startReceiver()
+            let notifications = NSWorkspace.shared.notificationCenter
+            notifications.addObserver(self, selector: #selector(willSleep),
+                                      name: NSWorkspace.willSleepNotification, object: nil)
+            notifications.addObserver(self, selector: #selector(didWake),
+                                      name: NSWorkspace.didWakeNotification, object: nil)
+        }
+
+        let timer = Timer(timeInterval: 60, target: self, selector: #selector(cleanInbox),
+                          userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        cleanupTimer = timer
+
+        if demoOnly {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.showDemoArrivals() }
+        } else {
+            let arguments = CommandLine.arguments
+            if let index = arguments.firstIndex(of: "--demo-after"),
+               arguments.indices.contains(index + 1),
+               let delay = TimeInterval(arguments[index + 1]), delay.isFinite, delay >= 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.showDemoScreenshot()
+                }
+            }
+        }
+    }
+
+    private func startReceiver() {
         do {
             let storage = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                      appropriateFor: nil, create: true)
@@ -65,35 +125,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.async { self?.handle(event) }
             }
             self.receiver = receiver
+            receiver.setInternetEnabled(UserDefaults.standard.bool(forKey: internetPreference))
             receiver.start()
         } catch {
             report("Couldn’t start the local receiver.", error: error)
         }
+    }
 
-        let timer = Timer(timeInterval: 60, target: self, selector: #selector(cleanInbox),
-                          userInfo: nil, repeats: true)
-        RunLoop.main.add(timer, forMode: .common)
-        cleanupTimer = timer
-
-        let arguments = CommandLine.arguments
-        if let index = arguments.firstIndex(of: "--demo-after"),
-           arguments.indices.contains(index + 1),
-           let delay = TimeInterval(arguments[index + 1]), delay.isFinite, delay >= 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                self?.showDemoScreenshot()
-            }
-        }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if receiverReady, pairedDevices.isEmpty { showPairingCode() }
+        return true
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        savePanel == nil ? .terminateNow : .terminateCancel
+        exportingCard == nil ? .terminateNow : .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         cleanupTimer?.invalidate()
         receiver?.stop()
         for card in cards where card.isDemo {
-            if let screenshot = card.screenshot { try? inbox.discard(screenshot) }
+            if let file = card.content?.file { try? inbox.discard(file) }
         }
     }
 
@@ -110,20 +163,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = NSMenu()
         menu.autoenablesItems = false
+        menu.delegate = self
+        networkItem = menu.addItem(withTitle: demoOnly ? "Demo preview · Receiver off" : "Starting local receiver…",
+                                   action: nil, keyEquivalent: "")
+        networkItem?.isEnabled = false
         pairAction = menu.addItem(withTitle: "Pair a Device…", action: #selector(showPairingCode), keyEquivalent: "")
+        internetAction = menu.addItem(withTitle: "Internet Transfer", action: #selector(toggleInternetTransfer), keyEquivalent: "")
         devicesItem = menu.addItem(withTitle: "Devices", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "Show Phone Position Marker", action: #selector(showPositionMarker), keyEquivalent: "")
         menu.addItem(.separator())
         showAction = menu.addItem(withTitle: "Show Demo Screenshot",
                                   action: #selector(showDemoScreenshot), keyEquivalent: "")
+        menu.addItem(withTitle: "Show Demo Arrivals",
+                     action: #selector(showDemoArrivals), keyEquivalent: "")
         arrivalsItem = menu.addItem(withTitle: "Arrivals", action: nil, keyEquivalent: "")
         saveAction = menu.addItem(withTitle: "Save As…", action: #selector(saveActiveCard), keyEquivalent: "")
         copyAction = menu.addItem(withTitle: "Copy Image", action: #selector(copyActiveCard), keyEquivalent: "")
+        openAction = menu.addItem(withTitle: "Open in Safari", action: #selector(openActiveLink), keyEquivalent: "")
         cancelAction = menu.addItem(withTitle: "Cancel Transfer", action: #selector(cancelActiveCard), keyEquivalent: "")
         dismissAction = menu.addItem(withTitle: "Dismiss", action: #selector(dismissActiveCard), keyEquivalent: "")
         errorItem = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
         errorItem?.isHidden = true
         errorItem?.isEnabled = false
         menu.addItem(.separator())
+        loginAction = menu.addItem(withTitle: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
+        loginAction?.isEnabled = !demoOnly
         quitAction = menu.addItem(withTitle: "Quit Flix", action: #selector(quit), keyEquivalent: "q")
         for item in menu.items where item.action != nil { item.target = self }
 
@@ -133,26 +197,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateActions()
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        if let loginAction { LaunchAtLogin.update(loginAction) }
+    }
+
+    @objc private func toggleLogin() {
+        guard !demoOnly else { return }
+        do {
+            try LaunchAtLogin.toggle()
+            if let loginAction { LaunchAtLogin.update(loginAction) }
+        } catch { report("Couldn’t change Launch at Login. Install Flix in Applications and try again.", error: error) }
+    }
+
+    @objc private func willSleep() { receiver?.suspend() }
+    @objc private func didWake() {
+        cleanInbox()
+        receiver?.resume()
+        arrangeCards()
+    }
+
     private func updateActions() {
-        let canInteract = savePanel == nil
+        let canInteract = exportingCard == nil
         showAction?.isEnabled = canInteract
         quitAction?.isEnabled = canInteract
         pairAction?.isEnabled = receiverReady && canInteract
-        saveAction?.isEnabled = activeCard?.screenshot != nil && canInteract
-        copyAction?.isEnabled = activeCard?.screenshot != nil && canInteract
+        internetAction?.isEnabled = receiver != nil && canInteract
+        let internetEnabled = UserDefaults.standard.bool(forKey: internetPreference)
+        internetAction?.state = internetEnabled ? .on : .off
+        internetAction?.title = internetEnabled && !internetReady ? "Internet Transfer · Receiver Unavailable" : "Internet Transfer"
+        let kind = activeCard?.kind
+        saveAction?.isHidden = kind == .link
+        saveAction?.isEnabled = activeCard?.content?.file != nil && canInteract
+        copyAction?.title = switch kind {
+        case .link: "Copy Link"
+        case .text: "Copy Text"
+        default: "Copy Image"
+        }
+        copyAction?.isHidden = kind == .document || kind == .video
+        copyAction?.isEnabled = activeCard?.content != nil && canInteract
+        openAction?.isHidden = kind != .link
+        openAction?.isEnabled = activeCard?.content?.link != nil && canInteract
         cancelAction?.isHidden = activeCard?.receiving != true
         cancelAction?.isEnabled = activeCard?.receiving == true
-        dismissAction?.isEnabled = activeCard != nil && activeCard !== exportingCard
-        for card in cards {
-            card.panel?.setActions(ready: card.screenshot != nil, receiving: card.receiving,
-                                   exporting: card === exportingCard)
-        }
+        dismissAction?.isEnabled = activeCard.map(canDismiss) ?? false
+        for card in cards { updateCard(card) }
+    }
+
+    @objc private func toggleInternetTransfer() {
+        guard let receiver else { return }
+        let enabled = !UserDefaults.standard.bool(forKey: internetPreference)
+        UserDefaults.standard.set(enabled, forKey: internetPreference)
+        receiver.setInternetEnabled(enabled)
+        updateActions()
+    }
+
+    private func canDismiss(_ card: PaperCard) -> Bool {
+        card !== exportingCard && !card.isDragging
+    }
+
+    private func updateCard(_ card: PaperCard) {
+        card.panel?.setState(card.state, actionsAvailable: exportingCard == nil, canDismiss: canDismiss(card))
     }
 
     private func refreshArrivals() {
         let menu = NSMenu()
         for card in cards.reversed() {
-            let item = menu.addItem(withTitle: card.name, action: #selector(showCard(_:)), keyEquivalent: "")
+            let item = menu.addItem(withTitle: card.displayName, action: #selector(showCard(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = card.id
         }
@@ -180,8 +290,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handle(_ event: ReceiverEvent) {
         switch event {
-        case .listening:
+        case .internetReceiverReady(let ready):
+            internetReady = ready
+            updateActions()
+        case .listening(let port):
+            networkItem?.title = "Ready on local network · Port \(port)"
             receiverReady = true
+            if CommandLine.arguments.contains("--position-marker") { showPositionMarker() }
             errorItem?.isHidden = true
             if pairOnLaunch {
                 pairOnLaunch = false
@@ -189,6 +304,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         case .unavailable(let message):
             receiverReady = false
+            pairingWindow?.receiverUnavailable()
+            networkItem?.title = "Local receiver unavailable"
             errorItem?.title = message
             errorItem?.isHidden = false
         case .pairingRequest(let id, let name):
@@ -206,35 +323,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refreshDevices()
         case .preview(let id, let name, let preview):
             guard card(id) == nil else { break }
-            let image = NSImage(cgImage: preview.image, size: .zero)
-            showCard(id: id, name: name, image: image, details: "Receiving…")
+            let image = preview.image.map { NSImage(cgImage: $0, size: .zero) }
+            showCard(id: id, name: name, image: image, kind: preview.kind, landingX: preview.landingX)
         case .progress(let id, let received, let total):
-            if let card = card(id) {
-                card.receiving = true
-                card.panel?.setProgress(receivedBytes: received, byteCount: total)
+            guard let card = card(id) else { return }
+            let changedState = !card.receiving
+            card.state = .receiving(receivedBytes: received, byteCount: total)
+            if !changedState {
+                updateCard(card)
+                return
             }
         case .interrupted(let id):
+            card(id)?.state = .interrupted
+        case .ready(let id, let content, let receivedAt, let restored):
             if let card = card(id) {
-                card.receiving = false
-                card.panel?.setFeedback("Transfer interrupted. Retry from the sender.")
+                let openOnArrival = !restored && card.content == nil && content.link != nil
+                card.state = .ready(content)
+                card.readyAt = card.content?.file?.receivedAt ?? receivedAt
+                refreshArrivals()
+                if card.kind == .text || card.kind == .link || card.kind == .screenshot {
+                    updateCard(card)
+                    arrangeCards()
+                }
+                if openOnArrival { openLinkInSafari(card, activates: false) }
             }
-        case .ready(let id, let screenshot):
-            if let card = card(id) {
-                card.screenshot = screenshot
-                card.receiving = false
-                card.panel?.setFeedback("Ready · \(screenshot.url.pathExtension.uppercased())")
-            }
+        case .openClipboardLink(_, let url):
+            Task { await openClipboardLink(url) }
         case .removed(let id):
             if let card = card(id) { closeCard(card) }
         }
         updateActions()
     }
 
+    @objc private func showPositionMarker() {
+        guard let fingerprint = receiver?.positioningFingerprint else { return }
+        positionMarker.show(fingerprint: fingerprint)
+    }
+
     @objc private func showPairingCode() {
         receiver?.issuePairingCode { [weak self] code in
             DispatchQueue.main.async { [weak self] in
                 guard let self, let code else { return }
-                let panel = pairingWindow ?? PairingWindow { [weak self] id in self?.reviewPairing(id: id) }
+                let panel = pairingWindow ?? PairingWindow(refresh: { [weak self] in self?.showPairingCode() }) { [weak self] id in self?.reviewPairing(id: id) }
                 pairingWindow = panel
                 panel.show(code)
                 if let (id, name) = pairingRequests.first { panel.showRequest(id: id, name: name) }
@@ -288,45 +418,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showDemoScreenshot() {
-        guard savePanel == nil else { return }
-        do {
-            guard let fixture = Bundle.main.url(forResource: "Demo Screenshot", withExtension: "png") else {
-                throw CocoaError(.fileNoSuchFile)
-            }
-            let original = try Data(contentsOf: fixture)
-            guard let bitmap = NSBitmapImageRep(data: original) else { throw CocoaError(.fileReadCorruptFile) }
-            let image = NSImage(size: bitmap.size)
-            image.addRepresentation(bitmap)
-            let details = "\(bitmap.pixelsWide) × \(bitmap.pixelsHigh) px · PNG"
-            let item = try inbox.stage(original, named: fixture.lastPathComponent)
-            if let previous = cards.first(where: \.isDemo) {
-                do { try discardDemo(previous) }
-                catch {
-                    try? inbox.discard(item)
-                    throw error
-                }
-            }
-            showCard(id: UUID(), name: item.name, image: image, details: details, demo: item)
-        } catch {
-            report("Couldn’t open the demo screenshot.", error: error)
+        showDemoFile("Demo Screenshot", extension: "png", kind: .screenshot, landingX: nil)
+    }
+
+    @objc private func showDemoArrivals() {
+        showDemoFile("Demo Screenshot", extension: "png", kind: .screenshot, landingX: 0)
+        showDemoFile("Demo Document", extension: "pdf", kind: .document, landingX: 0.33)
+        showDemoFile("Demo Video", extension: "mp4", kind: .video, landingX: 0.66)
+        if let url = URL(string: "https://example.org/") {
+            showCard(id: UUID(), name: "Demo Link", image: nil, kind: .link, landingX: 1, demo: .link(url))
         }
     }
 
-    private func showCard(id: UUID, name: String, image: NSImage, details: String, demo: IncomingScreenshot? = nil) {
-        let card = PaperCard(id: id, name: name, isDemo: demo != nil, controller: self)
-        let panel = PaperPanel(image: image, name: name, details: details, target: card)
-        card.panel = panel
-        card.screenshot = demo
+    private func showDemoFile(_ name: String, extension ext: String, kind: ArrivalKind, landingX: Double?) {
+        do {
+            guard let fixture = Bundle.main.url(forResource: name, withExtension: ext) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            let original = try Data(contentsOf: fixture)
+            let item = try inbox.stage(original, named: fixture.lastPathComponent)
+            showCard(id: UUID(), name: item.name, image: kind == .screenshot ? NSImage(data: original) : nil,
+                     kind: kind, landingX: landingX, demo: .file(item))
+        } catch {
+            report("Couldn’t open the demo \(kind.label.lowercased()).", error: error)
+        }
+    }
+
+    private var arrivalScreen: NSScreen? {
+        let pointer = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main
+    }
+
+    private func displayID(_ screen: NSScreen?) -> NSNumber? {
+        screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+    }
+
+    private func showCard(id: UUID, name: String, image: NSImage?, kind: ArrivalKind, landingX: Double?,
+                          demo: ArrivalContent? = nil) {
+        let card = PaperCard(id: id, name: name, kind: kind, landingX: landingX ?? 1,
+                             isDemo: demo != nil, controller: self)
+        card.displayID = displayID(arrivalScreen)
+        card.panel = PaperPanel(image: image, name: name, kind: kind, target: card)
+        if let demo {
+            card.state = .ready(demo)
+            card.readyAt = card.content?.file?.receivedAt ?? .now
+        }
         cards.append(card)
         refreshArrivals()
         updateActions()
-        panel.land(slot: cards.count - 1)
+        arrangeCards(landing: card)
+    }
+
+    private func arrangeCards(landing: PaperCard? = nil) {
+        guard !cards.contains(where: \.isDragging) else { return }
+        let screens = NSScreen.screens
+        let availableIDs = Set(screens.compactMap(displayID))
+        for card in cards where card.displayID.map(availableIDs.contains) != true {
+            card.displayID = displayID(arrivalScreen)
+        }
+        for screen in screens {
+            let arrivals = cards.filter { $0.displayID == displayID(screen) }
+            let area = PaperPlacement.usableArea(in: screen.visibleFrame)
+            guard !area.isEmpty else { continue }
+            let sizes = arrivals.map { $0.panel?.preferredSize(in: area.size) ?? PaperPlacement.size }
+            let frames = PaperPlacement.frames(in: screen.visibleFrame, aims: arrivals.map(\.landingX),
+                                               preferredSizes: sizes)
+            for (card, frame) in zip(arrivals, frames) {
+                if let frame {
+                    if card.panel?.frame != frame || card.panel?.isVisible == false || card === landing {
+                        let center = CGPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY)
+                        card.panel?.place(at: frame, landing: card === landing, origin: center)
+                    }
+                } else {
+                    card.panel?.hide()
+                }
+            }
+        }
+    }
+
+    func applicationDidChangeScreenParameters(_ notification: Notification) { arrangeCards() }
+
+    fileprivate func dragChanged() {
+        updateActions()
+        arrangeCards()
     }
 
     @objc private func showCard(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? UUID, let card = card(id) else { return }
         cards.removeAll { $0 === card }
         cards.append(card)
+        arrangeCards()
         card.panel?.orderFrontRegardless()
         refreshArrivals()
         updateActions()
@@ -335,14 +516,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func card(_ id: UUID) -> PaperCard? { cards.first { $0.id == id } }
 
     @objc private func saveActiveCard() { activeCard?.saveAs() }
-    @objc private func copyActiveCard() { activeCard?.copyImage() }
+    @objc private func copyActiveCard() { activeCard?.copyItem() }
+    @objc private func openActiveLink() { activeCard?.openLink() }
     @objc private func cancelActiveCard() { activeCard?.cancel() }
     @objc private func dismissActiveCard() { activeCard?.dismiss() }
 
     fileprivate func saveAs(_ card: PaperCard) {
-        guard let item = card.screenshot, savePanel == nil else { return }
+        guard let item = card.content?.file, exportingCard == nil else { return }
+        let original: InboxFileSnapshot
+        do {
+            original = try InboxFileSnapshot(file: item)
+        } catch {
+            report("Couldn’t read the original file.", error: error, card: card)
+            return
+        }
         let panel = NSSavePanel()
-        panel.title = "Save Screenshot"
+        // Arrival cards stay at .floating, including arrivals during this dialog.
+        // Keep the deliberate export above them so its controls remain reachable.
+        panel.level = .modalPanel
+        panel.title = "Save \(card.kind.label)"
         panel.nameFieldStringValue = item.name
         if let type = UTType(filenameExtension: item.url.pathExtension) {
             panel.allowedContentTypes = [type]
@@ -356,27 +548,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate()
         panel.begin { [weak self] response in
             guard let self else { return }
-            if response == .OK, let destination = savePanel?.url {
-                do {
-                    let original = try Data(contentsOf: item.url, options: .mappedIfSafe)
-                    try original.write(to: destination, options: .atomic)
-                    card.panel?.setFeedback("Saved")
-                } catch {
-                    report("Couldn’t save the image. Try another location.", error: error, card: card)
-                }
-            }
+            let destination = response == .OK ? savePanel?.url : nil
             savePanel = nil
-            exportingCard = nil
-            updateActions()
-            cleanInbox()
+            Task { await finishSave(card, original: original, destination: destination) }
             if NSApp.isActive, let previousApp, previousApp != NSRunningApplication.current {
                 previousApp.activate()
             }
         }
     }
 
-    fileprivate func copyImage(_ card: PaperCard) {
-        guard let item = card.screenshot, savePanel == nil else { return }
+    private func finishSave(_ card: PaperCard, original: InboxFileSnapshot, destination: URL?) async {
+        if let destination {
+            card.panel?.setFeedback("Saving…")
+            let write = Task.detached(priority: .userInitiated) {
+                try original.write(to: destination, replacing: true)
+            }
+            let result = await write.result
+            exportingCard = nil
+            switch result {
+            case .success: dismiss(card)
+            case .failure(let error): report("Couldn’t save the file. Try another location.", error: error, card: card)
+            }
+        } else {
+            exportingCard = nil
+        }
+        updateActions()
+        cleanInbox()
+    }
+
+    fileprivate func openLink(_ card: PaperCard) {
+        guard exportingCard == nil else { return }
+        openLinkInSafari(card, activates: true)
+    }
+
+    private func openLinkInSafari(_ card: PaperCard, activates: Bool) {
+        guard let url = card.content?.link else { return }
+        Task { [weak card] in
+            do {
+                try await launchSafari(url, activates: activates)
+                card?.panel?.setFeedback("Opened in Safari")
+            } catch {
+                card?.panel?.setFeedback("Couldn’t open Safari. Try Copy Link.", isError: true)
+            }
+        }
+    }
+
+    private func openClipboardLink(_ url: URL) async {
+        do {
+            try await launchSafari(url, activates: true)
+        } catch {
+            report("Couldn’t open the clipboard link in Safari.", error: error)
+        }
+    }
+
+    private func launchSafari(_ url: URL, activates: Bool) async throws {
+        let workspace = NSWorkspace.shared
+        guard let safari = workspace.urlForApplication(withBundleIdentifier: "com.apple.Safari") else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = activates
+        configuration.promptsUserIfNeeded = activates
+        _ = try await workspace.open([url], withApplicationAt: safari, configuration: configuration)
+    }
+
+    fileprivate func copyItem(_ card: PaperCard) {
+        guard exportingCard == nil else { return }
+        if let note = card.content?.note {
+            let clipboard = NSPasteboard.general
+            clipboard.clearContents()
+            if clipboard.setString(note, forType: .string) { dismiss(card) }
+            else { card.panel?.setFeedback("Couldn’t copy the text.", isError: true) }
+            return
+        }
+        if let url = card.content?.link {
+            let clipboard = NSPasteboard.general
+            let item = NSPasteboardItem()
+            item.setString(url.absoluteString, forType: .string)
+            item.setString(url.absoluteString, forType: .URL)
+            clipboard.clearContents()
+            let copied = clipboard.writeObjects([item])
+            if copied { dismiss(card) }
+            else { card.panel?.setFeedback("Couldn’t copy the link.", isError: true) }
+            return
+        }
+        guard card.kind == .screenshot else { return }
+        guard let item = card.content?.file else { return }
 
         do {
             let data = try Data(contentsOf: item.url)
@@ -394,7 +651,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !clipboardItem.types.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
             clipboard.clearContents()
             guard clipboard.writeObjects([clipboardItem]) else { throw CocoaError(.fileWriteUnknown) }
-            card.panel?.setFeedback("Copied to Clipboard")
+            // Pasteboard owns eager PNG/TIFF bytes before temporary storage is removed.
+            dismiss(card)
         } catch {
             report("Couldn’t copy the image.", error: error, card: card)
         }
@@ -406,37 +664,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     fileprivate func dismiss(_ card: PaperCard) {
-        guard card !== exportingCard else { return }
+        guard canDismiss(card) else { return }
         if card.isDemo {
             do { try discardDemo(card) }
-            catch { report("Couldn’t remove the temporary image. Try Dismiss again.", error: error, card: card) }
+            catch { report("Couldn’t remove the temporary arrival. Try Dismiss again.", error: error, card: card) }
         } else {
             receiver?.dismiss(id: card.id)
         }
     }
 
     private func discardDemo(_ card: PaperCard) throws {
-        if let item = card.screenshot { try inbox.discard(item) }
+        if let item = card.content?.file { try inbox.discard(item) }
         closeCard(card)
     }
 
     private func closeCard(_ card: PaperCard) {
-        card.panel?.orderOut(nil)
+        card.panel?.hide()
         card.panel = nil
         cards.removeAll { $0 === card }
+        arrangeCards()
         refreshArrivals()
         updateActions()
     }
 
     @objc private func cleanInbox() {
         let now = Date.now
-        for card in cards where card !== exportingCard {
-            if let item = card.screenshot, now.timeIntervalSince(item.receivedAt) >= TemporaryInbox.lifetime {
+        for card in cards where canDismiss(card) {
+            if let readyAt = card.readyAt, now.timeIntervalSince(readyAt) >= TemporaryInbox.lifetime {
                 dismiss(card)
             }
         }
         do {
-            try inbox.removeExpired(at: now, preserving: cards.compactMap { $0.screenshot?.url })
+            try inbox.removeExpired(at: now, preserving: cards.compactMap { $0.content?.file?.url })
         } catch {
             logger.error("Could not clean up the inbox: \(error.localizedDescription)")
         }
@@ -453,7 +712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quit() {
-        guard savePanel == nil else { return }
+        guard exportingCard == nil else { return }
         NSApp.terminate(nil)
     }
 }

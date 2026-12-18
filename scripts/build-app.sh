@@ -18,11 +18,16 @@ contents="$staging_dir/Flix.app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
 
 cp -X "$source_dir/Info.plist" "$contents/Info.plist"
-cp -X "$source_dir/Resources/Demo Screenshot.png" "$contents/Resources/"
-xcrun swiftc -swift-version 6 -O -module-name Flix \
-    -target "$(uname -m)-apple-macosx14.0" \
-    "$source_dir/"*.swift -o "$contents/MacOS/Flix"
-codesign --force --sign - "$staging_dir/Flix.app"
+cp -X "$source_dir/Resources/"* "$contents/Resources/"
+for arch in arm64 x86_64; do
+    xcrun swiftc -swift-version 6 -O -module-name Flix \
+        -target "$arch-apple-macosx14.0" \
+        "$source_dir/"*.swift -o "$staging_dir/Flix-$arch"
+done
+xcrun lipo -create "$staging_dir/Flix-arm64" "$staging_dir/Flix-x86_64" -output "$contents/MacOS/Flix"
+xcrun swift "$repo_dir/scripts/make-icon.swift" "$staging_dir/Flix.iconset"
+iconutil -c icns "$staging_dir/Flix.iconset" -o "$contents/Resources/Flix.icns"
+codesign --force --sign "${FLIX_SIGN_IDENTITY:--}" "$staging_dir/Flix.app"
 codesign --verify --strict "$staging_dir/Flix.app"
 
 if [[ -d "$local_app" ]]; then

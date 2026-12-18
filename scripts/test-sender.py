@@ -7,6 +7,7 @@ import getpass
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -170,17 +171,27 @@ def send(args, receiver, path):
             raise SenderError("--interrupt-after must be between 1 byte and the original size minus 1.")
         digest = hashlib.file_digest(original, "sha256").hexdigest()
         original.seek(0)
-        preview, kind = preview_bytes(args, size)
-        state = receiver.request("POST", f"{path}/offer",
-                                 {"name": args.original.name, "byteCount": size, "sha256": digest})["state"]
-        if state in ("ready", "dismissed"):
-            print(f"Transfer already {state}.")
-            return
-        state = receiver.request("PUT", f"{path}/preview", preview, content_type=kind)["state"]
-        print(f"Preview accepted: {state}. Sending {size:,} original bytes…", flush=True)
-        result = receiver.request("PUT", f"{path}/original", original, size=size,
-                                  content_type="application/octet-stream", interrupt=args.interrupt_after)
-        print(f"{result['state']}; source SHA-256: {digest}")
+        preview, mime = preview_bytes(args, size) if args.preview or args.kind == "screenshot" else (b"", None)
+        upload(args, receiver, path, original, args.original.name, size, digest, args.kind, preview, mime)
+
+
+def upload(args, receiver, path, original, name, size, digest, kind, preview, mime):
+    offer = {"name": name, "byteCount": size, "sha256": digest}
+    if kind != "screenshot":
+        offer["kind"] = kind
+    if args.landing_x is not None:
+        if not 0 <= args.landing_x <= 1:
+            raise SenderError("--landing-x must be between 0 and 1.")
+        offer["landingX"] = args.landing_x
+    state = receiver.request("POST", f"{path}/offer", offer)["state"]
+    if state in ("ready", "dismissed"):
+        print(f"Transfer already {state}.")
+        return
+    state = receiver.request("PUT", f"{path}/preview", preview, content_type=mime)["state"]
+    print(f"Preview accepted: {state}. Sending {size:,} original bytes…", flush=True)
+    result = receiver.request("PUT", f"{path}/original", original, size=size,
+                              content_type="application/octet-stream", interrupt=getattr(args, "interrupt_after", None))
+    print(f"{result['state']}; source SHA-256: {digest}")
 
 
 def main():
@@ -192,10 +203,15 @@ def main():
     pairing = commands.add_parser("pair", help="Pair using copied QR details and Mac approval.")
     pairing.add_argument("--name", default=f"Test sender ({socket.gethostname().split('.')[0]})")
     pairing.add_argument("--pairing-file", type=Path, help="Read pairing details from a file or '-' for stdin.")
-    sending = commands.add_parser("send", help="Send a preview and the unchanged screenshot.")
+    sending = commands.add_parser("send", help="Send a screenshot, MP4 video, PDF or TXT file.")
     sending.add_argument("original", type=Path)
+    sending.add_argument("--kind", choices=("screenshot", "video", "document"), default="screenshot")
     sending.add_argument("--preview", type=Path, help="A small PNG or JPEG to display before the original is ready.")
-    sending.add_argument("--id", type=uuid.UUID, help="Reuse a transfer ID to retry or check idempotency.")
+    link = commands.add_parser("link", help="Send an HTTP or HTTPS link.")
+    link.add_argument("url")
+    for action in (sending, link):
+        action.add_argument("--id", type=uuid.UUID, help="Reuse a transfer ID to retry or check idempotency.")
+        action.add_argument("--landing-x", type=float, metavar="0–1", help="Aim horizontally, from left to right.")
     sending.add_argument("--interrupt-after", type=int, metavar="BYTES",
                          help="Disconnect after sending part of the original; then retry with the printed ID.")
     for command, help_text in (("status", "Inspect a transfer."), ("cancel", "Cancel a transfer.")):
@@ -209,9 +225,16 @@ def main():
             receiver = Receiver(json.loads(args.credential.read_text()), args.host, args.port)
             transfer_id = args.id or uuid.uuid4()
             path = f"/v1/transfers/{transfer_id}"
-            if args.command == "send":
+            if args.command in ("send", "link"):
                 print(f"Transfer ID: {transfer_id}", flush=True)
-                send(args, receiver, path)
+                if args.command == "send":
+                    send(args, receiver, path)
+                else:
+                    original = args.url.encode()
+                    if not 0 < len(original) <= 4096:
+                        raise SenderError("Link must be between 1 byte and 4 KiB.")
+                    upload(args, receiver, path, io.BytesIO(original), "Web Link", len(original),
+                           hashlib.sha256(original).hexdigest(), "link", b"", None)
             else:
                 print(json.dumps(receiver.request({"status": "GET", "cancel": "DELETE"}[args.command], path)))
     except (SenderError, OSError, ValueError, KeyError, TypeError, AttributeError,

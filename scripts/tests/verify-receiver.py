@@ -4,6 +4,8 @@
 import argparse
 from contextlib import closing
 import hashlib
+import plistlib
+from datetime import datetime, timedelta, timezone
 import http.client
 import json
 import queue
@@ -34,6 +36,7 @@ class Harness:
         )
         self.pending = queue.Queue()
         self.events = []
+        self.crashed = False
 
         def read_events():
             for line in self.process.stdout:
@@ -46,15 +49,21 @@ class Harness:
         return self
 
     def __exit__(self, exception_type, *_):
-        self.process.stdin.close()
+        if not self.process.stdin.closed:
+            self.process.stdin.close()
         try:
             self.process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.process.terminate()
             self.process.wait(timeout=5)
         self.process.stdout.close()
-        if exception_type is None:
+        if exception_type is None and not self.crashed:
             check(self.process.returncode == 0, "Receiver did not stop cleanly")
+
+    def crash(self):
+        self.crashed = True
+        self.process.kill()
+        self.process.wait(timeout=5)
 
     def command(self, command):
         self.process.stdin.write(command + "\n")
@@ -260,6 +269,49 @@ def verify_transfer(harness, client, inbox, original, preview):
     print("Untrusted rejection, early preview, progress, interrupted retry, exact bytes and deduplication passed.")
 
 
+def verify_internet_listener(harness, local, original, preview, lan):
+    harness.command("internet-on")
+    port = harness.wait("internetReceiver", lambda event: event["ready"])["port"]
+    if lan:
+        # A Bonjour hostname can resolve to 127.0.0.1 on this host.
+        interfaces = subprocess.check_output(["/sbin/ifconfig"], text=True)
+        for fields in (line.split() for line in interfaces.splitlines()):
+            if len(fields) >= 2 and fields[0] == "inet" and not fields[1].startswith("127."):
+                with socket.socket() as sock:
+                    sock.settimeout(2)
+                    check(sock.connect_ex((fields[1], port)) != 0, "Internet receiver was exposed on LAN")
+
+    internet = Client({"port": port, "certificateSHA256": local.fingerprint}, False)
+    internet.token = local.token
+    answer(internet.request("POST", "/v1/pair", {}), 404)
+    answer(internet.request("GET", "/v1/android/update"), 404)
+
+    transfer_id, path, metadata = transfer(original)
+    answer(internet.request("POST", path + "/offer", metadata, trusted=False), 401)
+    answer(local.request("POST", path + "/offer", metadata), state="offered")
+    answer(local.request("PUT", path + "/preview", preview))
+    matches = event_matches(transfer_id)
+    harness.wait("preview", matches)
+    with closing(local.start_original(path, original)) as connection:
+        harness.wait("progress", lambda event: matches(event) and event["receivedBytes"] > 0)
+        connection.sock.shutdown(socket.SHUT_WR)
+    harness.wait("interrupted", matches)
+    answer(internet.request("POST", path + "/offer", metadata), state="interrupted")
+    answer(internet.request("PUT", path + "/original", original), state="ready")
+    ready = harness.wait("ready", matches)
+    check(Path(ready["path"]).read_bytes() == original, "Internet retry changed the original")
+    answer(local.request("POST", path + "/offer", metadata), state="ready")
+    check(harness.preview_count(transfer_id) == 1, "Switching routes created a duplicate preview")
+    harness.command("dismiss " + transfer_id)
+    harness.wait("removed", matches)
+    harness.command("internet-off")
+    harness.wait("internetReceiver", lambda event: not event["ready"])
+    with socket.socket() as sock:
+        sock.settimeout(2)
+        check(sock.connect_ex(("127.0.0.1", port)) != 0, "Disabled internet receiver still accepted connections")
+    print("Verified private internet listener, local pairing/update restriction and exact retry across routes.")
+
+
 def verify_cancel(harness, client, inbox, original, preview):
     transfer_id, path, metadata = transfer(original)
     matches = event_matches(transfer_id)
@@ -277,6 +329,174 @@ def verify_cancel(harness, client, inbox, original, preview):
     harness.command("dismiss " + transfer_id)
     harness.wait("removed", matches)
     print("Cancel removed the partial upload and preserved one retryable card.")
+
+
+def verify_arrivals(harness, client, inbox):
+    fixtures = [
+        ("link", "Web Link", b"https://example.org/paper?q=desk", 0),
+        ("video", "Demo Video.mp4", (FIXTURE.parent / "Demo Video.mp4").read_bytes(), 0.5),
+        ("document", "Demo Document.pdf", (FIXTURE.parent / "Demo Document.pdf").read_bytes(), 1),
+        ("text", "Shared Text.txt", "\ufeff  First line\r\nदूसरी पंक्ति 📝\n ".encode(), 0.5),
+    ]
+    arrivals = []
+    for kind, name, original, aim in fixtures:
+        transfer_id, path, metadata = transfer(original)
+        metadata.update(name=name, kind=kind, landingX=aim)
+        answer(client.request("POST", path + "/offer", metadata), state="offered")
+        answer(client.request("PUT", path + "/preview", b""), state="receiving")
+        event = harness.wait("preview", event_matches(transfer_id))
+        check(event["kind"] == kind and event["landingX"] == aim, "Arrived with the wrong type or placement")
+        arrivals.append((transfer_id, path, original, kind))
+
+    for transfer_id, path, original, kind in reversed(arrivals):
+        answer(client.request("PUT", path + "/original", original), state="ready")
+        event = harness.wait("ready", event_matches(transfer_id))
+        if kind == "link":
+            check(not event["restored"], "A new link was marked as restored")
+            check(event["url"] == original.decode() and "path" not in event, "Link was altered or staged as a file")
+        else:
+            check(Path(event["path"]).read_bytes() == original, "Original bytes were altered")
+        if kind == "text":
+            check(event["note"].encode() == original, "Note preview text changed")
+        check(harness.preview_count(transfer_id) == 1, "Item did not retain a single arrival")
+
+    for transfer_id, _, _, _ in arrivals:
+        harness.command("dismiss " + transfer_id)
+        harness.wait("removed", event_matches(transfer_id))
+    check(not list(inbox.iterdir()), "Dismissing mixed arrivals left files behind")
+
+    original = b"file:///etc/passwd"
+    transfer_id, path, metadata = transfer(original)
+    answer(client.request("POST", path + "/offer", {**metadata, "kind": "link", "landingX": 1.1}), 400)
+    answer(client.request("POST", path + "/offer", {**metadata, "kind": "link"}), state="offered")
+    answer(client.request("PUT", path + "/preview", b""), state="receiving")
+    answer(client.request("PUT", path + "/original", original), 422)
+    harness.wait("interrupted", event_matches(transfer_id))
+    check(not list(inbox.iterdir()), "Rejected link left a staged original")
+    original = b"\xff"
+    transfer_id, path, metadata = transfer(original)
+    metadata.update(name="Shared Text.txt", kind="text")
+    answer(client.request("POST", path + "/offer", {**metadata, "byteCount": 256 * 1024 + 1}), 413)
+    answer(client.request("POST", path + "/offer", metadata), state="offered")
+    answer(client.request("PUT", path + "/preview", b""), state="receiving")
+    answer(client.request("PUT", path + "/original", original), 422)
+    harness.wait("interrupted", event_matches(transfer_id))
+    check(not list(inbox.iterdir()), "Rejected text left a staged original")
+    print("Mixed arrivals kept their placement and original bytes; unsafe link and invalid aim were rejected.")
+
+
+def verify_clipboard_link(harness, client):
+    original = b"https://example.org/paper?q=clipboard#section"
+    transfer_id, path, metadata = transfer(original)
+    metadata.update(name="Clipboard Link", kind="link", openInSafari=True)
+    answer(client.request("POST", path + "/offer", metadata), state="offered")
+    answer(client.request("PUT", path + "/preview", b""), state="receiving")
+    answer(client.request("PUT", path + "/original", original[:-1] + b"x"), 422)
+    harness.wait("interrupted", event_matches(transfer_id))
+    answer(client.request("PUT", path + "/original", original), state="ready")
+    opened = harness.wait("openClipboardLink", event_matches(transfer_id))
+    check(opened["url"] == original.decode(), "Clipboard link changed")
+    answer(client.request("POST", path + "/offer", metadata), state="ready")
+    answer(client.request("PUT", path + "/original", original), state="ready")
+    check(harness.preview_count(transfer_id) == 0, "Clipboard link created a card")
+    check(sum(event["event"] == "openClipboardLink" and event_matches(transfer_id)(event)
+              for event in harness.events) == 1, "Clipboard URL opened more than once")
+    return transfer_id, path, metadata
+
+
+def verify_restart_and_wake(executable, directory, client, original, preview):
+    inbox = directory / "inbox"
+    ready_id, ready_path, ready_metadata = transfer(original)
+    pending_id, pending_path, pending_metadata = transfer(original)
+    link = b"https://example.org/restart"
+    link_id, link_path, link_metadata = transfer(link)
+    link_metadata.update(name="Restart Link", kind="link")
+    with Harness(executable, directory) as harness:
+        client.port = harness.wait("listening")["port"]
+        answer(client.request("POST", link_path + "/offer", link_metadata), state="offered")
+        answer(client.request("PUT", link_path + "/preview", b""), state="receiving")
+        answer(client.request("PUT", link_path + "/original", link), state="ready")
+        check(not harness.wait("ready", event_matches(link_id))["restored"], "A new link was marked as restored")
+        answer(client.request("POST", ready_path + "/offer", ready_metadata), state="offered")
+        answer(client.request("POST", ready_path + "/commit", {"landingX": 0.25}), state="offered")
+        answer(client.request("PUT", ready_path + "/preview", preview))
+        landed = harness.wait("preview", event_matches(ready_id))
+        check(landed["landingX"] == 0.25, "Commit did not place the incoming card")
+        answer(client.request("PUT", ready_path + "/original", original), state="ready")
+        ready = harness.wait("ready", event_matches(ready_id))
+        ready_file = Path(ready["path"])
+        answer(client.request("POST", pending_path + "/offer", pending_metadata))
+        answer(client.request("PUT", pending_path + "/preview", preview))
+        harness.wait("preview", event_matches(pending_id))
+        with closing(client.start_original(pending_path, original)):
+            harness.wait("progress", lambda e: event_matches(pending_id)(e) and e["receivedBytes"] > 0)
+            harness.crash()
+
+    with Harness(executable, directory) as harness:
+        client.port = harness.wait("listening")["port"]
+        check(ready_file.exists(), "A crash lost the verified original")
+        check(not list(inbox.glob("*.partial")), "Restart left an abandoned partial")
+        answer(client.request("GET", ready_path), state="ready")
+        answer(client.request("GET", link_path), state="ready")
+        restored_link = next(event for event in harness.events
+                             if event["event"] == "ready" and event_matches(link_id)(event))
+        check(restored_link["restored"] and restored_link["url"] == link.decode(),
+              "Restoring a link did not identify it as an existing arrival")
+        answer(client.request("GET", pending_path), state="interrupted")
+        answer(client.request("POST", ready_path + "/offer", ready_metadata), state="ready")
+        answer(client.request("PUT", pending_path + "/original", original), state="ready")
+        retried = harness.wait("ready", event_matches(pending_id))
+        check(Path(retried["path"]).read_bytes() == original, "Restart retry altered the original")
+        check(harness.preview_count(ready_id) == 1 and harness.preview_count(pending_id) == 1,
+              "Recovery or retry created duplicate cards")
+        harness.command("sleep")
+        harness.wait("suspended")
+        harness.command("wake")
+        client.port = harness.wait("listening")["port"]
+        answer(client.request("GET", ready_path), state="ready")
+        answer(client.request("GET", pending_path), state="ready")
+        check(harness.preview_count(ready_id) == 1, "Wake replayed an existing arrival")
+        harness.command("dismiss " + pending_id)
+        harness.wait("removed", event_matches(pending_id))
+
+    # A ready arrival must expire from its original verification date.
+    record_path = directory / "settings" / "arrivals" / (ready_id.upper() + ".plist")
+    record = plistlib.loads(record_path.read_bytes())
+    old = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=25)
+    record["receivedAt"] = old
+    record["updatedAt"] = old
+    record_path.write_bytes(plistlib.dumps(record))
+    with Harness(executable, directory) as harness:
+        client.port = harness.wait("listening")["port"]
+        answer(client.request("GET", ready_path), 404)
+        answer(client.request("GET", pending_path), state="dismissed")
+        check(not ready_file.exists(), "Expired recovered original stayed in the inbox")
+    print("Crash recovery, same-ID retry, committed aim, sleep/wake and original-date expiry passed.")
+
+
+def verify_android_updates(client, directory):
+    updates = directory / "settings/android-updates"
+    (updates / "objects").mkdir(parents=True, exist_ok=True)
+    answer(client.request("GET", "/v1/android/update", trusted=False), 401)
+    check(answer(client.request("GET", "/v1/android/update"))["available"] is False, "Empty update feed was not empty")
+    apk = bytes(range(256)) * 4097
+    digest = hashlib.sha256(apk).hexdigest()
+    (updates / "objects" / (digest + ".apk")).write_bytes(apk)
+    metadata = {"packageName": "com.flix.sender", "versionCode": 8, "versionName": "0.7.0",
+                "minSdk": 26, "byteCount": len(apk), "sha256": digest, "notes": "Integration fixture"}
+    (updates / "latest.json").write_text(json.dumps(metadata))
+    manifest = answer(client.request("GET", "/v1/android/update"))
+    check(manifest["versionCode"] == 8 and manifest["sha256"] == digest, "Update manifest changed")
+    route = "/v1/android/update/" + digest + "/apk"
+    answer(client.request("GET", route, trusted=False), 401)
+    with closing(client.connect()) as connection:
+        connection.request("GET", route, headers={"Authorization": "Bearer " + client.token})
+        response = connection.getresponse()
+        check(response.status == 200 and response.read() == apk, "APK streaming changed or truncated bytes")
+    answer(client.request("GET", "/v1/android/update/not-a-hash/apk"), 404)
+    (updates / "latest.json").write_text(json.dumps({**metadata, "sha256": "0" * 64}))
+    check(answer(client.request("GET", "/v1/android/update"))["available"] is False, "Invalid publication was advertised")
+    print("Local Android updates: paired authentication, valid manifest, immutable APK bytes and corrupt-feed rejection passed.")
 
 
 def verify_hash_and_revocation(harness, client, device_id, inbox, original, preview):
@@ -305,7 +525,7 @@ def main():
     args = parser.parse_args()
     source_files = [
         SOURCES / name for name in
-        ("FlixReceiver.swift", "ReceiverHTTP.swift", "ReceiverIdentity.swift", "TemporaryInbox.swift")
+        ("Arrival.swift", "ArrivalJournal.swift", "AndroidUpdates.swift", "PairingQR.swift", "FlixReceiver.swift", "ReceiverHTTP.swift", "ReceiverIdentity.swift", "TemporaryInbox.swift")
     ]
     with tempfile.TemporaryDirectory(prefix="flix-receiver-test-") as temp:
         directory = Path(temp)
@@ -324,12 +544,28 @@ def main():
         preview = preview_path.read_bytes()
         with Harness(executable, directory) as harness:
             client, device_id = verify_pairing(harness, args.lan)
+            _, maximum_path, maximum = transfer(original)
+            maximum.update(name="Large.txt", kind="document", byteCount=2 * 1024**3)
+            answer(client.request("POST", maximum_path + "/offer", maximum), state="offered")
+            _, oversize_path, _ = transfer(original)
+            answer(client.request("POST", oversize_path + "/offer",
+                                  {**maximum, "byteCount": maximum["byteCount"] + 1}), 413)
             verify_transfer(harness, client, inbox, original, preview)
+            verify_internet_listener(harness, client, original, preview, args.lan)
             verify_cancel(harness, client, inbox, original, preview)
+            verify_arrivals(harness, client, inbox)
+            clipboard_id, clipboard_path, clipboard_metadata = verify_clipboard_link(harness, client)
+            verify_android_updates(client, directory)
+        verify_restart_and_wake(executable, directory, client, original, preview)
         with Harness(executable, directory) as harness:
             client.port = harness.wait("listening")["port"]
             code = harness.issue_code()
             check(code["certificateSHA256"] == client.fingerprint, "Receiver identity changed after restart")
+            answer(client.request("POST", clipboard_path + "/offer", clipboard_metadata), state="ready")
+            check(harness.preview_count(clipboard_id) == 0 and not any(
+                event["event"] == "openClipboardLink" and event_matches(clipboard_id)(event)
+                for event in harness.events), "Restart reopened the clipboard URL or created a card")
+            print("Verified clipboard URLs opened once without a card, including across retry and restart.")
             verify_hash_and_revocation(harness, client, device_id, inbox, original, preview)
         with Harness(executable, directory) as harness:
             client.port = harness.wait("listening")["port"]

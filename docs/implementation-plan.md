@@ -17,6 +17,38 @@ The [receiver protocol](receiver-protocol.md) specifies the pairing and screensh
 | **5. Android · Wrist flick and everyday sharing** | Tune the physical flick on your phone, add haptics and optional left/right aiming, and keep swipe and tap available. Extend the share target to links, then videos and documents. Let multi-item shares land as individual cards. | Try at least 20 deliberate flicks and 30 ordinary aiming or repositioning movements on your phone. Use 19 of 20 recognized flicks, zero accidental sends in those 30 movements, and no duplicate sends as initial targets. Record both screens if practical and aim for a median of 250 ms or less from a recognized flick to visible Mac motion on your usual Wi-Fi with a ready screenshot. Verify the Android share sheet sends each supported type. |
 | **6. Mac · Everyday install and reliability** | Package a real Flix.app with optional launch at login. Polish reconnect, permission prompts, sleep/wake, cleanup and recovery. Test a phone hotspot as the first option away from home Wi-Fi. | Run both apps through your normal screenshot → Codex and link → browser workflows. Confirm the receiver reconnects after a restart or IP change, pending files survive a brief interruption correctly, stale files expire, and nothing exports without an action you take. Record hotspot support for your actual phone and Mac. |
 
+## Phase 4 implementation status
+
+The Mac arrival implementation now includes horizontal placement, independent
+cards with overflow access through Arrivals, Receiving/Ready/Interrupted states,
+verified-file dragging with Finder file promises, link actions, muted MP4 playback,
+and PDF/TXT thumbnails with type-icon fallback. The existing Android screenshot
+protocol remains compatible. See the [Phase 4 test commands](../README.md#phase-4-usable-mac-arrivals).
+
+Build, LAN receiver regression, placement, exact-byte file promises and temporary
+cleanup checks pass. Native checks confirmed image paste into TextEdit, PDF
+thumbnail rendering and video playback. Live Finder/Codex drops, uninterrupted
+typing during arrival, light appearance and Reduce Motion still need hands-on
+acceptance checks on the usual desktop.
+
+## Phases 5 and 6 implementation status
+
+Phase 5 software now includes a lifecycle-gated one-shot wrist detector, standard
+haptics, optional relative aim committed before preview, tap/swipe fallback,
+HTTP/HTTPS links, MP4 videos, PDF/TXT documents, and multi-item batches with
+independent IDs/cards. Synthetic motion replay and Android API 26 integration
+pass; physical-phone calibration and the 20/30 movement targets are unverified.
+
+Phase 6 software now includes a versioned app bundle and icon, install and zip
+packaging scripts, opt-in Launch at Login, listener reconnect and sleep/wake
+handling, a durable local arrival journal, original hash checks after restart,
+private Android draft recovery, and 24-hour stale cleanup. Tests cover a killed
+receiver, interrupted original retry under the same ID, retained Ready state,
+dismissed IDs, wake and original-date expiry. Real Wi-Fi IP changes, OS permission
+approval, Launch at Login, hotspot and Finder/Codex handoffs remain device
+acceptance work. See [device validation](device-validation.md) for the exact
+remaining checks; no physical-phone results have been inferred from an emulator.
+
 ## Paper cards and temporary files
 
 - One incoming item gets one card. A small preview can start landing while the original transfers. The card shows progress until the file is ready, and actions that need the original become available after verification. A failed transfer can be retried or dismissed.

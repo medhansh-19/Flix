@@ -1,9 +1,43 @@
 import Foundation
 
-struct IncomingScreenshot: Sendable {
+struct InboxFile: Sendable {
     let url: URL
     let name: String
     let receivedAt: Date
+}
+
+// An open descriptor keeps the verified original available after its inbox entry is removed.
+final class InboxFileSnapshot: @unchecked Sendable {
+    private let source: FileHandle
+    private let lock = NSLock()
+
+    init(file: InboxFile) throws {
+        source = try FileHandle(forReadingFrom: file.url)
+    }
+
+    func write(to destination: URL, replacing: Bool = false) throws {
+        let temporary = destination.deletingLastPathComponent()
+            .appendingPathComponent(".flix-\(UUID().uuidString).partial")
+        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { throw Self.systemError() }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+
+        try lock.withLock {
+            try source.seek(toOffset: 0)
+            guard fcopyfile(source.fileDescriptor, descriptor, nil, copyfile_flags_t(COPYFILE_DATA)) == 0 else {
+                throw Self.systemError()
+            }
+        }
+        try output.close()
+        let result = replacing ? rename(temporary.path, destination.path)
+            : renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL))
+        guard result == 0 else { throw Self.systemError() }
+    }
+
+    private static func systemError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
 }
 
 struct TemporaryInbox: Sendable {
@@ -18,14 +52,26 @@ struct TemporaryInbox: Sendable {
         self.directory = directory
     }
 
-    func stage(_ data: Data, named name: String) throws -> IncomingScreenshot {
+    func stage(_ data: Data, named name: String) throws -> InboxFile {
         try prepare()
-        let url = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension("png")
+        let url = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension((name as NSString).pathExtension.lowercased())
         try data.write(to: url, options: .atomic)
-        return IncomingScreenshot(url: url, name: name, receivedAt: .now)
+        return InboxFile(url: url, name: name, receivedAt: .now)
     }
 
-    func discard(_ item: IncomingScreenshot) throws {
+    func restore(filename: String, named name: String, receivedAt: Date) -> InboxFile? {
+        guard (filename as NSString).lastPathComponent == filename,
+              UUID(uuidString: (filename as NSString).deletingPathExtension) != nil,
+              [ArrivalKind.screenshot, .video, .document].contains(where: {
+                  $0.fileExtensions.contains((filename as NSString).pathExtension)
+              }) else { return nil }
+        let url = directory.appendingPathComponent(filename)
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
+        return InboxFile(url: url, name: name, receivedAt: receivedAt)
+    }
+
+    func discard(_ item: InboxFile) throws {
         try remove(item.url)
     }
 
@@ -37,11 +83,16 @@ struct TemporaryInbox: Sendable {
         return (url, FileHandle(fileDescriptor: descriptor, closeOnDealloc: true))
     }
 
+    func availableBytes() throws -> Int? {
+        try prepare()
+        return try directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+    }
+
     func finishUpload(at partial: URL, named name: String, extension fileExtension: String) throws
-        -> IncomingScreenshot {
+        -> InboxFile {
         let destination = partial.deletingPathExtension().appendingPathExtension(fileExtension)
         try files.moveItem(at: partial, to: destination)
-        return IncomingScreenshot(url: destination, name: name, receivedAt: .now)
+        return InboxFile(url: destination, name: name, receivedAt: .now)
     }
 
     func discardUpload(at url: URL) throws {
@@ -69,7 +120,9 @@ struct TemporaryInbox: Sendable {
         var firstError: (any Error)?
         let preservedPaths = Set(current.map { $0.standardizedFileURL.path })
         for file in candidates where !preservedPaths.contains(file.standardizedFileURL.path) {
-            guard ["png", "jpg", "jpeg", "heic", "heif", "webp"].contains(file.pathExtension),
+            guard [ArrivalKind.screenshot, .video, .document].contains(where: {
+                    $0.fileExtensions.contains(file.pathExtension)
+                  }),
                   UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil
             else { continue }
 

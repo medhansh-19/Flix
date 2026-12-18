@@ -34,9 +34,15 @@ struct HTTPRequest {
     }
 }
 
+struct HTTPDownload {
+    let url: URL
+    let byteCount: Int
+}
+
 struct HTTPResponse {
     let status: Int
     let json: [String: any Sendable]
+    var download: HTTPDownload? = nil
 
     static func error(_ status: Int, _ message: String) -> Self {
         .init(status: status, json: ["error": message])
@@ -56,7 +62,12 @@ struct HTTPResponse {
         case 422: "Unprocessable Content"
         case 500: "Internal Server Error"
         case 503: "Service Unavailable"
+        case 507: "Insufficient Storage"
         default: "Error"
+        }
+        if let download {
+            return Data(("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.android.package-archive\r\n"
+                + "Cache-Control: no-store\r\nContent-Length: \(download.byteCount)\r\nConnection: close\r\n\r\n").utf8)
         }
         let payload = (try? JSONSerialization.data(withJSONObject: json)) ?? Data("{}".utf8)
         var response = Data(("HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\n"
@@ -88,8 +99,11 @@ final class HTTPPeer: @unchecked Sendable {
     private var left = 0
     private var closed = false
     private var responding = false
-    private var lastActivity = Date.now
-    private let started = Date.now
+    private var downloadFile: FileHandle?
+    private var downloadRemaining = 0
+    private var lastActivity = ProcessInfo.processInfo.systemUptime
+    private let started = ProcessInfo.processInfo.systemUptime
+    private var streamingUpload = false
 
     init(connection: NWConnection, queue: DispatchQueue, chooseBody: @escaping (HTTPRequest) -> HTTPBody,
          didClose: @escaping () -> Void) {
@@ -115,9 +129,9 @@ final class HTTPPeer: @unchecked Sendable {
     private func checkTimeout() {
         queue.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self, !self.closed else { return }
-            let now = Date.now
-            if now.timeIntervalSince(self.lastActivity) >= Self.idleTimeout ||
-                now.timeIntervalSince(self.started) >= Self.requestTimeout {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - self.lastActivity >= Self.idleTimeout ||
+                (!self.streamingUpload && now - self.started >= Self.requestTimeout) {
                 self.close()
             } else {
                 self.checkTimeout()
@@ -130,6 +144,8 @@ final class HTTPPeer: @unchecked Sendable {
         closed = true
         if case .stream(_, _, let abort) = body { abort() }
         body = nil
+        try? downloadFile?.close()
+        downloadFile = nil
         connection.stateUpdateHandler = nil
         connection.cancel()
         didClose()
@@ -140,7 +156,7 @@ final class HTTPPeer: @unchecked Sendable {
             [weak self] data, _, complete, error in
             guard let self, !self.closed, !self.responding else { return }
             if let data, !data.isEmpty {
-                self.lastActivity = .now
+                self.lastActivity = ProcessInfo.processInfo.systemUptime
                 self.consume(data)
             }
             if self.responding { return }
@@ -168,6 +184,7 @@ final class HTTPPeer: @unchecked Sendable {
         buffer.removeAll(keepingCapacity: false)
         body = chooseBody(request)
         if case .reject(let response) = body { send(response); return }
+        if case .stream = body { streamingUpload = true }
         left = request.length
         if left > 0, request.headers["expect"]?.lowercased() == "100-continue" {
             connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8),
@@ -212,8 +229,40 @@ final class HTTPPeer: @unchecked Sendable {
 
     private func send(_ response: HTTPResponse) {
         guard !closed, !responding else { return }
+        if let download = response.download {
+            guard let file = try? FileHandle(forReadingFrom: download.url) else {
+                send(.error(404, "This Android build is no longer available."))
+                return
+            }
+            responding = true
+            downloadFile = file
+            downloadRemaining = download.byteCount
+            connection.send(content: response.encoded, completion: .contentProcessed { [weak self] error in
+                guard let self, error == nil else { self?.close(); return }
+                self.sendDownloadChunk()
+            })
+            return
+        }
         responding = true
         connection.send(content: response.encoded, contentContext: .finalMessage, isComplete: true,
                         completion: .contentProcessed { [weak self] _ in self?.close() })
+    }
+
+    private func sendDownloadChunk() {
+        guard !closed, let downloadFile else { return }
+        do {
+            guard downloadRemaining > 0,
+                  let chunk = try downloadFile.read(upToCount: min(64 * 1024, downloadRemaining)),
+                  !chunk.isEmpty else { close(); return }
+            downloadRemaining -= chunk.count
+            lastActivity = ProcessInfo.processInfo.systemUptime
+            let final = downloadRemaining == 0
+            connection.send(content: chunk, contentContext: final ? .finalMessage : .defaultMessage,
+                            isComplete: true, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                if error != nil || final { self.close() }
+                else { self.sendDownloadChunk() }
+            })
+        } catch { close() }
     }
 }

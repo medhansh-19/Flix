@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Flix</string>
+    <style name="Theme.Flix" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowBackground">#E8EDE7</item>
+    </style>
+</resources>

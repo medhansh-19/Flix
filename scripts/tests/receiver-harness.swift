@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import AppKit
 
 func output(_ event: String, _ values: [String: Any] = [:]) {
     var message = values
@@ -16,27 +17,39 @@ struct ReceiverHarness {
     static func main() throws {
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let inbox = TemporaryInbox(directory: directory.appendingPathComponent("inbox", isDirectory: true))
+        // Keep integration tests independent of a running Flix app.
+        let testPort: UInt16 = 45840
         let receiver = try FlixReceiver(
             storageDirectory: directory.appendingPathComponent("settings", isDirectory: true),
-            inbox: inbox,
+            inbox: inbox, loopbackPort: testPort,
             onEvent: { event in
                 switch event {
+                case let .internetReceiverReady(ready):
+                    output("internetReceiver", ["ready": ready, "port": testPort])
                 case let .listening(port):
                     output("listening", ["port": port])
                 case let .unavailable(message):
-                    output("unavailable", ["message": message])
+                    output(message.contains("sleeps") ? "suspended" : "unavailable", ["message": message])
                 case let .pairingRequest(id, name):
                     output("pairingRequest", ["id": id, "name": name])
                 case let .pairingsChanged(devices):
                     output("devices", ["devices": devices.map { ["id": $0.id.uuidString, "name": $0.name] }])
-                case let .preview(id, name, _):
-                    output("preview", ["id": id.uuidString, "name": name])
+                case let .preview(id, name, preview):
+                    var values: [String: Any] = ["id": id.uuidString, "name": name, "kind": preview.kind.rawValue]
+                    if let landingX = preview.landingX { values["landingX"] = landingX }
+                    output("preview", values)
                 case let .progress(id, receivedBytes, byteCount):
                     output("progress", ["id": id.uuidString, "receivedBytes": receivedBytes, "byteCount": byteCount])
                 case let .interrupted(id):
                     output("interrupted", ["id": id.uuidString])
-                case let .ready(id, screenshot):
-                    output("ready", ["id": id.uuidString, "path": screenshot.url.path])
+                case let .ready(id, content, _, restored):
+                    var values: [String: Any] = ["id": id.uuidString, "restored": restored]
+                    if let file = content.file { values["path"] = file.url.path }
+                    if let link = content.link { values["url"] = link.absoluteString }
+                    if let note = content.note { values["note"] = note }
+                    output("ready", values)
+                case let .openClipboardLink(id, url):
+                    output("openClipboardLink", ["id": id.uuidString, "url": url.absoluteString])
                 case let .removed(id):
                     output("removed", ["id": id.uuidString])
                 }
@@ -48,6 +61,27 @@ struct ReceiverHarness {
         while let line = readLine() {
             let fields = line.split(separator: " ", maxSplits: 1)
             switch fields.first {
+            case "internet-on": receiver.setInternetEnabled(true)
+            case "internet-off": receiver.setInternetEnabled(false)
+            case "sleep": receiver.suspend()
+            case "wake": receiver.resume()
+            case "qr":
+                guard fields.count == 2 else { continue }
+                let path = String(fields[1])
+                receiver.issuePairingCode { code in
+                    guard let code,
+                          let image = PairingQR.image(PairingQR.payload(code)),
+                          let tiff = image.tiffRepresentation,
+                          let bitmap = NSBitmapImageRep(data: tiff),
+                          let png = bitmap.representation(using: .png, properties: [:]),
+                          let data = try? JSONEncoder().encode(code),
+                          var values = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    else { output("noCode"); return }
+                    do { try png.write(to: URL(fileURLWithPath: path), options: .atomic) }
+                    catch { output("noCode"); return }
+                    values["qrPayload"] = PairingQR.payload(code)
+                    output("qr", values)
+                }
             case "pair":
                 receiver.issuePairingCode { code in
                     if let code,

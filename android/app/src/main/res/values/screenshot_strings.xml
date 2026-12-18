@@ -1,0 +1,4 @@
+<resources>
+    <string name="screenshot_dismiss_label">Flix screenshot preview replacement</string>
+    <string name="screenshot_dismiss_description">Dismisses only Android System UI’s screenshot preview while the Flix screenshot companion is enabled. Flix then shows its own preview. It does not read other apps, log screen text, or send screenshots automatically. Turn it off here at any time.</string>
+</resources>
