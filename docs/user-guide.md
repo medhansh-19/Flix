@@ -6,7 +6,7 @@ Send screenshots, photos, videos, documents, links and text from Android to a Ma
 
 ## Install
 
-Download both files from [GitHub Releases](https://github.com/medhansh-19/Flix/releases). Sign in with an account that has repository access. The ZIP labeled **Source code** is for developers.
+Download both files from [GitHub Releases](https://github.com/medhansh-19/Flix/releases). The ZIP labeled **Source code** is for developers.
 
 1. **Mac running macOS 14 or later** — Download the universal macOS ZIP for Apple silicon or Intel. Double-click it, move Flix.app to Applications, then open it. Look for Flix in the menu bar. Quit any older copy first.
 2. **Mac permissions** — Allow local network access and incoming connections if prompted. If you declined, check System Settings → Privacy & Security → Local Network and Network → Firewall → Options. Launch at Login is optional.

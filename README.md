@@ -4,8 +4,6 @@ Send a screenshot from Android to your Mac with a wrist flick. It lands in a tem
 
 ## Install
 
-Sign in to GitHub with an account that has access to this private repository.
-
 | Device | Download | Install |
 | --- | --- | --- |
 | Mac · macOS 14+ · Intel or Apple silicon | [Mac ZIP](https://github.com/medhansh-19/Flix/releases/download/v0.7.0/Flix-0.7.0-macOS-universal.zip) | Unzip, move Flix to Applications and open it. |

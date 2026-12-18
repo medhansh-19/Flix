@@ -1,6 +1,6 @@
 # Build from source
 
-On macOS 14 or newer install Xcode or Command Line Tools with Swift 6, Git, Python 3.11+, JDK 17 and Android Studio. In SDK Manager install Android SDK Platform 36, Build Tools 36 and Platform Tools. Use an account with repository access.
+On macOS 14 or newer install Xcode or Command Line Tools with Swift 6, Git, Python 3.11+, JDK 17 and Android Studio. In SDK Manager install Android SDK Platform 36, Build Tools 36 and Platform Tools.
 
 ```sh
 git clone https://github.com/medhansh-19/Flix.git
